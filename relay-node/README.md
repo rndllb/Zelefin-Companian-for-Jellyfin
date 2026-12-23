@@ -60,6 +60,21 @@ The hook id is random and is the only secret in the address. Registrations live 
 
 `GET /healthz` returns `{ "ok": true, "apns": true, "fcm": true }` when at least one sender loaded. The process must bind `process.env.PORT`.
 
+## Evey Web Push
+
+Evey 0.1.24 and later sends notifications as standard Web Push. The app registers an address here with Evey at sign-in;
+there is no webhook or plugin to set up.
+
+| Route | Meaning |
+| --- | --- |
+| `POST /wp/apns/<device token>` | iPhone, iPad, Mac: the encrypted body goes to Apple, and the app's notification extension decrypts it |
+| `POST /wp/fcm/<registration token>` | Android: the encrypted body goes to Firebase as a data message, and the app decrypts it |
+
+The relay cannot read these messages and stores nothing about them. It answers `201` when Apple or Google took the
+message, `410` when the token is dead (Evey then drops the subscription), and allows 60 messages a minute per address.
+
+The routes below, the older Evey webhook and plugin channels, stay for app versions released before Web Push.
+
 ## Evey server channels (one webhook per server)
 
 `POST /evey/v2/channels` makes a channel and returns its **ticket key** (kept in the Evey plugin `zelefin-push`),

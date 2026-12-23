@@ -10,6 +10,7 @@ import { normalizeId } from "./evey.js";
 import { EVEY_DEFAULT_CATEGORIES, EveyHookStore, SeenDeliveries, eveyEventName, eveyEventShape, eveyMessage, sanitizeCategories, verifyEveySignature } from "./evey.js";
 import { HookStore } from "./hooks.js";
 import { siloMessage, verifySiloSignature } from "./silo.js";
+import { MinuteLimit, apnsPayload, fcmPayload, readBody, validToken } from "./webpush.js";
 
 const PORT = Number(process.env.PORT) || 3000;
 const BUNDLE_ID = (process.env.APNS_BUNDLE_ID || "app.zelefin.client").trim();
@@ -218,20 +219,27 @@ function fcmTokenIsDead(status, body) {
 }
 
 async function sendFcmToken(account, token, message, authorization) {
+  return postFcm(account, fcmMessageFor(token, message), authorization);
+}
+
+async function postFcm(account, payload, authorization) {
   const response = await fetch(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(account.projectId)}/messages:send`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${authorization}`,
       "content-type": "application/json",
     },
-    body: JSON.stringify(fcmMessageFor(token, message)),
+    body: JSON.stringify(payload),
   });
   const body = await response.json().catch(() => ({}));
   return { status: response.status, ok: response.ok, expired: !response.ok && fcmTokenIsDead(response.status, body) };
 }
 
 async function sendToken(creds, token, message, authorization) {
-  const json = payloadFor(message);
+  return sendApns(creds, token, payloadFor(message), authorization);
+}
+
+async function sendApns(creds, token, json, authorization) {
   let last = { status: 0, body: "", ok: false };
   for (const production of hosts(creds.preferProduction)) {
     const host = production ? "api.push.apple.com" : "api.sandbox.push.apple.com";
@@ -255,6 +263,47 @@ app.disable("x-powered-by");
   const hops = Number(setting);
   app.set("trust proxy", Number.isInteger(hops) ? hops : setting);
 }
+// Evey's Web Push. Registered before the JSON parser: the body is ciphertext. 201 means delivered to Apple or Google,
+// and 410 makes Evey drop a subscription whose phone is gone.
+const webPushLimit = new MinuteLimit(60);
+app.post("/wp/:platform/:token", async (req, res) => {
+  const { platform, token } = req.params;
+  if (!validToken(platform, token)) {
+    res.status(404).end();
+    return;
+  }
+  const body = await readBody(req).catch(() => null);
+  if (!body || body.length === 0) {
+    res.status(body ? 400 : 413).end();
+    return;
+  }
+  if (!webPushLimit.allow(token)) {
+    res.status(429).end();
+    return;
+  }
+  try {
+    let result;
+    if (platform === "apns") {
+      const creds = credentials();
+      if (!creds) return void res.status(503).end();
+      result = await sendApns(creds, token, apnsPayload(body), jwtFor(creds));
+    } else {
+      const account = fcmAccount();
+      if (!account) return void res.status(503).end();
+      result = await postFcm(account, fcmPayload(token, body), await fcmAuthorization(account));
+    }
+    if (result.ok) {
+      res.status(201).end();
+    } else {
+      console.log(`webpush: ${platform} answered ${result.status}`);
+      res.status(result.expired ? 410 : 502).end();
+    }
+  } catch (error) {
+    console.log(`webpush: ${platform} failed: ${error.message}`);
+    res.status(502).end();
+  }
+});
+
 // Keep the raw bytes too: Silo signs the exact body it sends.
 app.use(express.json({ limit: "256kb", verify: (req, _res, buf) => { req.rawBody = buf; } }));
 
